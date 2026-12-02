@@ -13,9 +13,10 @@ const MESSAGES = {
 
 /**
  * Bepaalt de huidige positie. Volgt de GPS maximaal `maxWait` ms en stopt zodra de
- * nauwkeurigheid goed genoeg is. Geeft { lat, lon, acc } (acc in meters).
+ * nauwkeurigheid goed genoeg is. Geeft { lat, lon, acc, time } (acc in meters, time in ms).
+ * Met `signal` (AbortController) stop je eerder; je krijgt dan de beste positie tot dat moment.
  */
-export function locate({ onProgress, maxWait = 12000, goodAccuracy = 25 } = {}) {
+export function locate({ onProgress, maxWait = 12000, goodAccuracy = 25, signal } = {}) {
   return new Promise((resolve, reject) => {
     if (!('geolocation' in navigator)) {
       reject(new Error('Dit toestel of deze browser kan geen locatie bepalen.'));
@@ -33,9 +34,18 @@ export function locate({ onProgress, maxWait = 12000, goodAccuracy = 25 } = {}) 
       if (best) resolve(best);
       else reject(error || new Error(MESSAGES[3]));
     };
+    if (signal) {
+      const onAbort = () => finish(new Error('Het bepalen van je locatie is afgebroken.'));
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const onPosition = (pos) => {
+      if (done) return;
       const c = pos.coords;
-      const p = { lat: c.latitude, lon: c.longitude, acc: Math.round(c.accuracy || 0) };
+      const p = { lat: c.latitude, lon: c.longitude, acc: Math.round(c.accuracy || 0), time: Date.now() };
       if (!best || p.acc <= best.acc) {
         best = p;
         if (onProgress) onProgress(p);

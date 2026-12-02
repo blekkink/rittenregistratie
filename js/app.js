@@ -9,7 +9,7 @@ import {
   $, $$, uid, fmtKm, fmtTime, dayLabel, isoDate, hhmm, dateFromInputs, fmtDuration, relativeTime, escapeHtml, sleep, capitalize,
 } from './util.js';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 const state = {
   trips: [],
@@ -22,6 +22,12 @@ const state = {
 let form = null; // het geopende ritformulier
 let speech = null; // lopende spraakherkenning
 let speechBroken = false; // spraakherkenning in de app werkt niet: gebruik dicteren via het toetsenbord
+let startJob = null; // vertreklocatie die na 'Rit starten' op de achtergrond wordt bepaald
+let starting = false; // voorkomt dat een dubbele tik twee ritten start
+
+// Alleen GPS-posities uit de eerste anderhalve minuut na vertrek tellen als vertreklocatie. Gaat de app
+// tussendoor naar de achtergrond, dan levert iOS de positie anders pas bij terugkomst: op de bestemming.
+const START_FIX_WINDOW = 90 * 1000;
 
 // ---------------------------------------------------------------- gegevens
 
@@ -39,19 +45,44 @@ function previousTrip(beforeIso, excludeId) {
   return prev;
 }
 
+/** Eindstand van de laatste afgeronde rit vóór nu, of null als die (nog) niet bekend is. */
+function lastKnownKm() {
+  const prev = previousTrip(new Date().toISOString());
+  return prev && Number.isFinite(prev.end.km) ? prev.end.km : null;
+}
+
+// Eerst het geheugen bijwerken en dan pas de database: zo werkt wat intussen op de achtergrond loopt
+// (vertreklocatie, adressen opzoeken) altijd met de nieuwste versie van een rit.
 async function saveTrip(trip) {
-  await db.putTrip(trip);
   const i = state.trips.findIndex((t) => t.id === trip.id);
+  const previous = i >= 0 ? state.trips[i] : null;
   if (i >= 0) state.trips[i] = trip;
   else state.trips.push(trip);
+  try {
+    await db.putTrip(trip);
+  } catch (e) {
+    const j = state.trips.indexOf(trip);
+    if (j >= 0) {
+      if (previous) state.trips[j] = previous;
+      else state.trips.splice(j, 1);
+    }
+    throw e;
+  }
 }
 
 async function removeTrip(id) {
-  await db.deleteTrip(id);
+  const trip = state.trips.find((t) => t.id === id);
   state.trips = state.trips.filter((t) => t.id !== id);
+  try {
+    await db.deleteTrip(id);
+  } catch (e) {
+    if (trip && !state.trips.some((t) => t.id === id)) state.trips.push(trip);
+    throw e;
+  }
 }
 
 const newPoint = (time, km = null) => ({ time, address: '', km, lat: null, lon: null, acc: null, place: null, addrPending: false });
+const round6 = (x) => Math.round(x * 1e6) / 1e6;
 
 // ---------------------------------------------------------------- algemeen
 
@@ -84,10 +115,13 @@ function renderHome() {
   $('#card-active').hidden = !a;
   if (a) {
     $('#active-start-time').textContent = `${dayLabel(a.start.time)}, ${fmtTime(a.start.time)}`;
-    $('#active-start-addr').textContent = a.start.address || (a.start.addrPending ? 'adres wordt opgezocht…' : 'onbekend');
+    $('#active-start-addr').textContent = startAddressText(a);
     $('#active-start-km').textContent = `${fmtKm(a.start.km)} km`;
     $('#active-type').textContent = TYPE_LABELS[a.type] + (a.purpose ? ` · ${a.purpose}` : '');
     renderActiveDuration();
+  } else {
+    const km = lastKnownKm();
+    $('#idle-info').textContent = km != null ? `Geen rit actief · laatste stand ${fmtKm(km)} km` : 'Geen rit actief';
   }
   renderInstallHint();
   renderStats();
@@ -98,6 +132,20 @@ function renderHome() {
 function renderActiveDuration() {
   const a = activeTrip();
   if (a) $('#active-duration').textContent = fmtDuration((Date.now() - new Date(a.start.time)) / 60000);
+}
+
+/** Tekst voor het vertrekadres van een rit, ook terwijl de locatie nog wordt bepaald. */
+function startAddressText(trip, unknown = 'onbekend – tik op Wijzigen om het in te vullen') {
+  const p = trip.start;
+  if (p.address) return p.address;
+  if (startJob && startJob.id === trip.id) return startJob.best ? `locatie bepalen… (± ${startJob.best.acc} m)` : 'locatie bepalen…';
+  if (p.addrPending) return 'adres wordt opgezocht…';
+  return unknown;
+}
+
+function renderActiveStart() {
+  const a = activeTrip();
+  if (a) $('#active-start-addr').textContent = startAddressText(a);
 }
 
 function renderInstallHint() {
@@ -197,18 +245,137 @@ const MODES = {
   add: { title: 'Rit achteraf toevoegen', submit: 'Rit toevoegen', btn: 'primary' },
 };
 
+/**
+ * Rit starten met één tik: de beginstand is de eindstand van de vorige rit, de vertrektijd is nu en de
+ * vertreklocatie wordt op de achtergrond bepaald. Alleen als er nog geen beginstand bekend is (de
+ * allereerste rit) verschijnt het formulier.
+ */
+async function onStartClick() {
+  if (starting || activeTrip()) return;
+  const km = lastKnownKm();
+  if (km == null) {
+    openStart();
+    return;
+  }
+  starting = true;
+  const nowIso = new Date().toISOString();
+  const trip = {
+    id: uid(), status: 'active', type: state.settings.defaultType || 'zakelijk', purpose: '', route: '', source: 'live',
+    start: newPoint(nowIso, km), end: null, createdAt: nowIso, updatedAt: nowIso,
+  };
+  try {
+    await saveTrip(trip);
+  } catch (e) {
+    toast(`Starten is mislukt: ${e.message}`);
+    return;
+  } finally {
+    starting = false;
+  }
+  trackStartLocation(trip);
+  renderHome();
+  toast(`Rit gestart met beginstand ${fmtKm(km)} km. Goede reis!`);
+}
+
+/** Bepaalt op de achtergrond de vertreklocatie van een net gestarte rit en zoekt het adres op. */
+function trackStartLocation(trip) {
+  cancelStartLocation();
+  const t0 = new Date(trip.start.time).getTime();
+  const job = { id: trip.id, ctrl: new AbortController(), best: null, cancelled: false };
+  startJob = job;
+  const usable = (p) => !!p && p.time - t0 <= START_FIX_WINDOW;
+  locate({
+    signal: job.ctrl.signal,
+    onProgress: (p) => {
+      if (job.cancelled || !usable(p)) return;
+      job.best = p;
+      renderActiveStart();
+    },
+  })
+    .then((p) => ({ fix: usable(p) ? p : job.best, error: null }))
+    .catch((e) => ({ fix: job.best, error: e }))
+    .then(async ({ fix, error }) => {
+      if (startJob === job) startJob = null;
+      if (job.cancelled) return;
+      if (fix) await applyStartFix(job.id, fix);
+      else if (error && !job.ctrl.signal.aborted) toast(`Vertreklocatie niet gevonden. ${error.message}`, 6000);
+      renderActiveStart();
+      syncFormStart(state.trips.find((t) => t.id === job.id));
+    })
+    .catch((e) => console.error(e));
+}
+
+/** Stopt het bepalen van de vertreklocatie zonder iets op te slaan (rit geannuleerd of gewist). */
+function cancelStartLocation() {
+  if (!startJob) return;
+  startJob.cancelled = true;
+  startJob.ctrl.abort();
+  startJob = null;
+}
+
+/** De app gaat naar de achtergrond (iOS pauzeert hem dan): rond af met de beste positie tot nu toe. */
+function finishStartLocationNow() {
+  if (startJob) startJob.ctrl.abort();
+}
+
+/** Legt de gevonden vertreklocatie vast, tenzij de rit intussen is geannuleerd of het adres zelf is ingevuld. */
+async function applyStartFix(id, fix) {
+  const cur = state.trips.find((t) => t.id === id);
+  if (!cur || cur.start.lat != null || cur.start.address) return;
+  const t = structuredClone(cur);
+  const p = t.start;
+  p.lat = round6(fix.lat);
+  p.lon = round6(fix.lon);
+  p.acc = fix.acc;
+  const match = matchPlace(fix.lat, fix.lon, state.places);
+  p.address = match ? match.place.address : '';
+  p.place = match ? match.place.name : null;
+  p.addrPending = !match;
+  t.updatedAt = new Date().toISOString();
+  await saveTrip(t);
+  syncFormStart(t);
+  if (!form) renderHome();
+  if (p.addrPending) resolvePendingAddresses();
+}
+
+/** Neemt een later gevonden vertreklocatie of -adres over in een geopend formulier van dezelfde rit. */
+function syncFormStart(trip) {
+  if (!form || !trip || form.trip.id !== trip.id) return;
+  if (form.mode === 'stop') {
+    form.trip.start = structuredClone(trip.start); // het vertrek wordt hier niet bewerkt
+    renderStopSummary();
+    return;
+  }
+  if (!form.hasStart) return;
+  const addrEl = $('#f-start-addr');
+  if (addrEl.dataset.userEdited || addrEl.value.trim()) return; // zelf ingevuld: niet overschrijven
+  const p = trip.start;
+  if (p.lat != null) {
+    Object.assign(form.trip.start, { lat: p.lat, lon: p.lon, acc: p.acc, place: p.place, address: p.address, addrPending: p.addrPending });
+  }
+  addrEl.value = p.address || '';
+  if (p.address) setStatus('start', 'ok', p.place ? `★ ${p.place}` : `Vertrekadres gevonden${p.acc != null ? ` (GPS ± ${p.acc} m)` : ''}`);
+  else if (p.addrPending) setStatus('start', 'loading', 'Adres opzoeken…');
+  else if (!(startJob && startJob.id === trip.id)) setStatus('start', 'error', 'Vertreklocatie niet gevonden. Vul het adres zelf in of kies een vaste locatie.');
+}
+
+/** Formulier voor een rit waarvan de beginstand nog niet bekend is (de allereerste rit). */
 function openStart() {
   const nowIso = new Date().toISOString();
-  const prev = previousTrip(nowIso);
   form = {
     mode: 'start',
     trip: {
       id: uid(), status: 'active', type: state.settings.defaultType || 'zakelijk', purpose: '', route: '', source: 'live',
-      start: newPoint(nowIso, prev ? prev.end.km : null), end: null,
+      start: newPoint(nowIso), end: null,
     },
   };
   openForm();
-  if (prev) setHeard('start', 'Overgenomen van je vorige rit. Klopt de stand niet? Pas hem aan.', 'info');
+  setHeard(
+    'start',
+    doneTrips().length
+      ? 'De eindstand van je vorige rit is niet bekend. Vul de kilometerstand in.'
+      : 'Eerste rit: vul de kilometerstand één keer in. Daarna neemt de app hem bij elke rit over van de vorige.',
+    'info'
+  );
   captureLocation('start');
 }
 
@@ -250,13 +417,7 @@ function openForm() {
   form.hasEnd = mode === 'stop' || mode === 'edit' || mode === 'add';
 
   $('#trip-title').textContent = m.title;
-  const summary = $('#f-summary');
-  summary.hidden = mode !== 'stop';
-  if (mode === 'stop') {
-    summary.innerHTML = `<span class="muted">Vertrokken</span> <b>${escapeHtml(dayLabel(trip.start.time).toLowerCase())} om ${fmtTime(trip.start.time)}</b><br>
-      ${escapeHtml(trip.start.address || 'adres onbekend')}<br>
-      <span class="muted">Beginstand</span> <b>${fmtKm(trip.start.km)} km</b>`;
-  }
+  renderStopSummary();
   $('#f-when').hidden = !form.editing;
   $('#f-end-time-wrap').hidden = !form.hasEnd;
   if (form.editing) {
@@ -278,6 +439,9 @@ function openForm() {
     setStatus(which, p && p.place ? 'ok' : '', p && p.place ? `★ ${p.place}` : '');
     setHeard(which, '');
   }
+  if (form.hasStart && startJob && startJob.id === trip.id && !trip.start.address) {
+    setStatus('start', 'loading', 'Vertreklocatie wordt nog bepaald…');
+  }
   setType(trip.type);
   $('#f-purpose').value = trip.purpose || '';
   $('#f-route').value = trip.route || '';
@@ -291,6 +455,16 @@ function openForm() {
   hideError();
   updateKmHints();
   show('trip');
+}
+
+function renderStopSummary() {
+  const summary = $('#f-summary');
+  summary.hidden = !form || form.mode !== 'stop';
+  if (summary.hidden) return;
+  const { start } = form.trip;
+  summary.innerHTML = `<span class="muted">Vertrokken</span> <b>${escapeHtml(dayLabel(start.time).toLowerCase())} om ${fmtTime(start.time)}</b><br>
+    ${escapeHtml(startAddressText(form.trip, 'adres onbekend'))}<br>
+    <span class="muted">Beginstand</span> <b>${fmtKm(start.km)} km</b>`;
 }
 
 function closeForm() {
@@ -385,8 +559,8 @@ async function captureLocation(which) {
   }
   if (!current()) return;
   const point = f.trip[which];
-  point.lat = Math.round(pos.lat * 1e6) / 1e6;
-  point.lon = Math.round(pos.lon * 1e6) / 1e6;
+  point.lat = round6(pos.lat);
+  point.lon = round6(pos.lon);
   point.acc = pos.acc;
   const addrEl = $(`#f-${which}-addr`);
 
@@ -573,6 +747,11 @@ async function onSubmit(event) {
   t.type = form.type;
   t.purpose = $('#f-purpose').value.trim();
   t.route = $('#f-route').value.trim();
+  if (mode === 'stop') {
+    // Het vertrek wordt hier niet bewerkt: neem de nieuwste versie (het adres kan intussen zijn gevonden).
+    const cur = state.trips.find((x) => x.id === t.id);
+    if (cur) t.start = structuredClone(cur.start);
+  }
 
   if (form.hasStart) {
     t.start.address = clean($('#f-start-addr').value);
@@ -641,38 +820,54 @@ async function onDelete() {
 async function onCancelActive() {
   const a = activeTrip();
   if (!a || !window.confirm('Lopende rit annuleren? Deze rit wordt niet bewaard.')) return;
+  if (startJob && startJob.id === a.id) cancelStartLocation();
   await removeTrip(a.id);
   renderHome();
   toast('Rit geannuleerd');
 }
 
-/** Vult adressen aan die eerder niet opgezocht konden worden (bijv. zonder internet). */
+/** Vult adressen aan die nog niet opgezocht konden worden (net gestart, of zonder internet). */
 let resolving = false;
+let resolveAgain = false;
 async function resolvePendingAddresses() {
-  if (resolving || !navigator.onLine) return;
+  if (!navigator.onLine) return;
+  if (resolving) {
+    resolveAgain = true; // er is iets bijgekomen: na de lopende ronde nog een keer
+    return;
+  }
   resolving = true;
   let changedAny = false;
   try {
-    for (const t of state.trips) {
-      let changed = false;
-      for (const p of [t.start, t.end]) {
-        if (!p || !p.addrPending || p.address || p.lat == null) continue;
+    do {
+      resolveAgain = false;
+      const jobs = [];
+      for (const t of state.trips) {
+        for (const k of ['start', 'end']) {
+          const p = t[k];
+          if (p && p.addrPending && !p.address && p.lat != null) jobs.push({ id: t.id, k, lat: p.lat, lon: p.lon });
+        }
+      }
+      for (const [i, job] of jobs.entries()) {
+        if (i > 0) await sleep(1100); // netjes blijven tegenover de gratis adresdiensten
+        let res = null;
         try {
-          const res = await reverseGeocode(p.lat, p.lon);
-          p.address = res.address;
-          p.addrPending = false;
-          changed = true;
+          res = await reverseGeocode(job.lat, job.lon);
         } catch (_) {
           /* later opnieuw proberen */
         }
-        await sleep(1100); // netjes blijven tegenover de gratis adresdiensten
-      }
-      if (changed) {
+        // Werk de actuele versie van de rit bij: die kan intussen zijn gewijzigd (bijv. beëindigd).
+        const cur = state.trips.find((t) => t.id === job.id);
+        const p = cur && cur[job.k];
+        if (!res || !p || !p.addrPending || p.address || p.lat !== job.lat || p.lon !== job.lon) continue;
+        const t = structuredClone(cur);
+        t[job.k].address = res.address;
+        t[job.k].addrPending = false;
         t.updatedAt = new Date().toISOString();
-        await db.putTrip(t);
+        await saveTrip(t);
+        if (job.k === 'start') syncFormStart(t);
         changedAny = true;
       }
-    }
+    } while (resolveAgain && navigator.onLine);
   } finally {
     resolving = false;
     if (changedAny && !form) renderHome();
@@ -875,9 +1070,10 @@ async function onWipe() {
   }
   if (!window.confirm(`Alle ${state.trips.length} ritten van deze telefoon wissen? Maak eerst een Excel-export als je ze wilt bewaren.`)) return;
   if (!window.confirm('Weet je het zeker? Dit kan niet ongedaan worden gemaakt.')) return;
-  await db.clearTrips();
+  cancelStartLocation();
   state.trips = [];
   state.lastExport = null;
+  await db.clearTrips();
   await db.setKV('lastExport', null);
   renderHome();
   toast('Alle ritten zijn gewist');
@@ -886,7 +1082,7 @@ async function onWipe() {
 // ---------------------------------------------------------------- opstarten
 
 function bindEvents() {
-  $('#btn-start').addEventListener('click', openStart);
+  $('#btn-start').addEventListener('click', onStartClick);
   $('#btn-stop').addEventListener('click', openStop);
   $('#btn-add').addEventListener('click', openAdd);
   $('#btn-edit-active').addEventListener('click', () => {
@@ -1016,7 +1212,10 @@ async function init() {
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   setInterval(renderActiveDuration, 30000);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+    if (document.hidden) {
+      finishStartLocationNow();
+      return;
+    }
     if (!form) renderHome();
     resolvePendingAddresses();
   });

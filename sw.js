@@ -1,6 +1,6 @@
 // Service worker: houdt de app-bestanden op de telefoon zodat de app ook zonder internet opent.
 // Verhoog VERSION bij elke wijziging van de app-bestanden; de telefoon haalt dan de nieuwe versie op.
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const CACHE = `ritten-${VERSION}`;
 const ASSETS = [
   './',
