@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Rittenregistratie</title>
+  <meta name="description" content="Rittenregistratie met GPS-adressen, kilometerstand (inspreken of typen) en Excel-export.">
+  <meta name="theme-color" content="#f2f4f3" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b100f" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Ritten">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+<div id="app">
+
+  <!-- ============================================================ HOOFDSCHERM -->
+  <section class="view" id="view-home">
+    <header class="topbar">
+      <div>
+        <h1>Rittenregistratie</h1>
+        <p class="sub" id="car-label"></p>
+      </div>
+      <button type="button" class="icon-btn" id="btn-settings" aria-label="Instellingen">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
+      </button>
+    </header>
+
+    <div class="banner" id="update-banner" hidden>
+      <span>Er is een nieuwe versie van de app geladen.</span>
+      <button type="button" class="btn primary" id="btn-reload">Vernieuwen</button>
+    </div>
+
+    <div class="banner install" id="install-hint" hidden>
+      <span>Zet de app op je beginscherm: tik in Safari op
+        <svg class="inline-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-label="Deel"><path d="M12 3v12M7.5 7.5 12 3l4.5 4.5M6 11H5v10h14V11h-1"/></svg>
+        en kies <b>Zet op beginscherm</b>.</span>
+      <button type="button" class="text-btn" id="install-dismiss">Begrepen</button>
+    </div>
+
+    <section class="card status-card" id="card-idle">
+      <p class="muted">Geen rit actief</p>
+      <button type="button" class="big-btn start" id="btn-start">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.6v14.8a1 1 0 0 0 1.5.86l12.3-7.4a1 1 0 0 0 0-1.72L8.5 3.74A1 1 0 0 0 7 4.6z" fill="currentColor"/></svg>
+        Rit starten
+      </button>
+      <button type="button" class="link-btn" id="btn-add">Rit achteraf toevoegen</button>
+    </section>
+
+    <section class="card status-card active" id="card-active" hidden>
+      <span class="live"><span class="dot"></span>Rit loopt · <span id="active-duration"></span></span>
+      <dl class="kv">
+        <div><dt>Vertrek</dt><dd id="active-start-time"></dd></div>
+        <div><dt>Van</dt><dd id="active-start-addr"></dd></div>
+        <div><dt>Beginstand</dt><dd id="active-start-km"></dd></div>
+        <div><dt>Soort</dt><dd id="active-type"></dd></div>
+      </dl>
+      <button type="button" class="big-btn stop" id="btn-stop">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></svg>
+        Rit beëindigen
+      </button>
+      <div class="row-links">
+        <button type="button" class="link-btn" id="btn-edit-active">Wijzigen</button>
+        <button type="button" class="link-btn danger" id="btn-cancel-active">Rit annuleren</button>
+      </div>
+    </section>
+
+    <section class="stats" id="stats" aria-label="Kilometers deze maand"></section>
+
+    <section class="card export-card">
+      <div>
+        <h2>Excel-bestand</h2>
+        <p class="muted" id="export-info"></p>
+      </div>
+      <button type="button" class="btn primary" id="btn-export">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></svg>
+        Exporteren
+      </button>
+    </section>
+
+    <section class="trips">
+      <h2>Ritten</h2>
+      <div id="trip-list"></div>
+      <button type="button" class="btn block" id="btn-more" hidden>Meer ritten tonen</button>
+    </section>
+  </section>
+
+  <!-- ============================================================ RITFORMULIER -->
+  <section class="view" id="view-trip" hidden>
+    <header class="topbar subbar">
+      <button type="button" class="text-btn" id="trip-cancel">Annuleren</button>
+      <h1 id="trip-title">Rit</h1>
+      <span></span>
+    </header>
+
+    <form id="trip-form" novalidate autocomplete="off">
+      <div class="card summary" id="f-summary" hidden></div>
+
+      <fieldset class="card" id="f-when" hidden>
+        <legend>Datum en tijd</legend>
+        <label for="f-date">Datum</label>
+        <input type="date" id="f-date">
+        <div class="grid2">
+          <div>
+            <label for="f-start-time">Vertrektijd</label>
+            <input type="time" id="f-start-time">
+          </div>
+          <div id="f-end-time-wrap">
+            <label for="f-end-time">Aankomsttijd</label>
+            <input type="time" id="f-end-time">
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="card" id="f-start">
+        <legend>Vertrek</legend>
+        <label for="f-start-addr">Vertrekadres</label>
+        <textarea id="f-start-addr" rows="2" placeholder="Straat en huisnummer, plaats"></textarea>
+        <p class="loc-status" id="f-start-status" role="status" hidden></p>
+        <div class="loc-actions">
+          <button type="button" class="chip" data-locate="start">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s7-6.2 7-12a7 7 0 0 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/></svg>
+            Huidige locatie
+          </button>
+          <select class="chip-select" data-places="start" aria-label="Vaste locatie kiezen of bewaren"></select>
+        </div>
+        <label for="f-start-km">Kilometerstand bij vertrek</label>
+        <div class="km-row">
+          <input id="f-start-km" class="km-input" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="bijv. 123456" autocomplete="off" enterkeyhint="done">
+          <button type="button" class="mic-btn" data-mic="start" aria-label="Kilometerstand inspreken">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4M8 22h8"/></svg>
+          </button>
+        </div>
+        <p class="heard" id="f-start-heard" aria-live="polite" hidden></p>
+        <p class="km-hint" id="f-start-hint" hidden></p>
+      </fieldset>
+
+      <fieldset class="card" id="f-end">
+        <legend>Aankomst</legend>
+        <label for="f-end-addr">Aankomstadres</label>
+        <textarea id="f-end-addr" rows="2" placeholder="Straat en huisnummer, plaats"></textarea>
+        <p class="loc-status" id="f-end-status" role="status" hidden></p>
+        <div class="loc-actions">
+          <button type="button" class="chip" data-locate="end">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s7-6.2 7-12a7 7 0 0 0-14 0c0 5.8 7 12 7 12z"/><circle cx="12" cy="10" r="2.5"/></svg>
+            Huidige locatie
+          </button>
+          <select class="chip-select" data-places="end" aria-label="Vaste locatie kiezen of bewaren"></select>
+        </div>
+        <label for="f-end-km">Kilometerstand bij aankomst</label>
+        <div class="km-row">
+          <input id="f-end-km" class="km-input" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="bijv. 123480" autocomplete="off" enterkeyhint="done">
+          <button type="button" class="mic-btn" data-mic="end" aria-label="Kilometerstand inspreken">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4M8 22h8"/></svg>
+          </button>
+        </div>
+        <p class="heard" id="f-end-heard" aria-live="polite" hidden></p>
+        <p class="distance" id="f-distance" hidden></p>
+      </fieldset>
+
+      <fieldset class="card" id="f-details">
+        <legend>Soort rit</legend>
+        <div class="segmented" id="f-type" role="group" aria-label="Soort rit">
+          <button type="button" data-type="zakelijk" aria-pressed="true">Zakelijk</button>
+          <button type="button" data-type="woonwerk" aria-pressed="false">Woon-werk</button>
+          <button type="button" data-type="prive" aria-pressed="false">Privé</button>
+        </div>
+        <label for="f-purpose">Doel / omschrijving <span class="optional">(optioneel)</span></label>
+        <input type="text" id="f-purpose" list="purpose-list" placeholder="bijv. klantbezoek, bezichtiging" autocomplete="off" enterkeyhint="done">
+        <datalist id="purpose-list"></datalist>
+        <details id="f-more">
+          <summary>Afwijkende route</summary>
+          <label for="f-route">Alleen invullen als je niet de gebruikelijke route reed</label>
+          <input type="text" id="f-route" placeholder="bijv. via Arnhem i.v.m. wegafsluiting" autocomplete="off" enterkeyhint="done">
+        </details>
+      </fieldset>
+
+      <p class="form-error" id="f-error" role="alert" hidden></p>
+
+      <div class="form-actions">
+        <button type="submit" class="btn big primary" id="f-submit">Opslaan</button>
+        <button type="button" class="btn danger-outline" id="f-delete" hidden>Rit verwijderen</button>
+      </div>
+    </form>
+  </section>
+
+  <!-- ============================================================ INSTELLINGEN -->
+  <section class="view" id="view-settings" hidden>
+    <header class="topbar subbar">
+      <button type="button" class="text-btn" id="settings-back">‹ Terug</button>
+      <h1>Instellingen</h1>
+      <span></span>
+    </header>
+
+    <form class="card" id="settings-form" autocomplete="off">
+      <h2>Voertuig</h2>
+      <label for="s-plate">Kenteken</label>
+      <input type="text" id="s-plate" autocapitalize="characters" placeholder="bijv. AB-123-C">
+      <label for="s-model">Merk en type</label>
+      <input type="text" id="s-model" placeholder="bijv. Volkswagen ID.4">
+      <label for="s-driver">Bestuurder</label>
+      <input type="text" id="s-driver" autocomplete="name" placeholder="Je naam">
+      <label for="s-type">Standaard soort rit</label>
+      <select id="s-type">
+        <option value="zakelijk">Zakelijk</option>
+        <option value="woonwerk">Woon-werk</option>
+        <option value="prive">Privé</option>
+      </select>
+    </form>
+
+    <section class="card">
+      <h2>Vaste locaties</h2>
+      <p class="muted small">Ben je binnen 150 meter van een vaste locatie, dan vult de app automatisch dat adres in. Je voegt ze toe in het ritscherm via <b>Vaste locatie… › Adres bewaren</b>.</p>
+      <ul class="places" id="places-list"></ul>
+    </section>
+
+    <section class="card">
+      <h2>Gegevens</h2>
+      <p class="muted small">Je ritten staan op deze telefoon. Exporteer regelmatig naar Excel (bijvoorbeeld in OneDrive): met dat bestand zet je alles terug, ook op een nieuwe telefoon.</p>
+      <label class="btn block" for="s-import">Herstellen uit Excel-bestand…</label>
+      <input type="file" id="s-import" class="visually-hidden" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet">
+      <button type="button" class="btn block danger-outline" id="s-wipe">Alle ritten wissen</button>
+    </section>
+
+    <section class="card">
+      <h2>Tips</h2>
+      <ul class="tips">
+        <li><b>Locatie:</b> kies ‘Sta toe’ als de app om je locatie vraagt. Vraagt hij het steeds opnieuw? Zet dan op je iPhone <i>Instellingen › Privacy en beveiliging › Locatievoorzieningen › Safari-websites</i> op ‘Bij gebruik van app’.</li>
+        <li><b>Inspreken:</b> tik op de microfoonknop en zeg de stand, bijvoorbeeld “honderddrieëntwintigduizend vierhonderdzesenvijftig” of “1 2 3 4 5 6”. Lukt dat niet, gebruik dan de microfoon op het toetsenbord (<i>Instellingen › Algemeen › Toetsenbord › Dicteren</i>).</li>
+        <li><b>Excel:</b> tik op ‘Exporteren’, kies <i>Bewaar in Bestanden</i> en dan je OneDrive-map. Kies ‘Vervang’ om steeds hetzelfde bestand bij te werken.</li>
+        <li><b>Controle:</b> sluit een beginstand niet aan op de vorige eindstand, dan zie je een ⚠︎ bij de rit en in de kolom ‘Controle’ in Excel.</li>
+      </ul>
+      <p class="muted small about">Versie <span id="app-version"></span> · Adressen via PDOK (Kadaster) en © OpenStreetMap-bijdragers. Alleen je GPS-positie wordt daarvoor verstuurd; je ritten blijven op je telefoon.</p>
+    </section>
+  </section>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</div>
+</body>
+</html>
